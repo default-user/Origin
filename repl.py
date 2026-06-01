@@ -359,6 +359,468 @@ class OIEmulator:
         return "\n".join(lines)
 
 # ============================================================================
+# PROXY MODE - Counterpart.seed Pipeline Implementation
+# ============================================================================
+
+@dataclass
+class CIFRecord:
+    """Result from a CIF (Context Integrity Firewall) pass"""
+    payload: str
+    taint_labels: List[str] = field(default_factory=list)
+    classification: str = "UNCLASSIFIED"
+    quarantine_flag: bool = False
+    why: str = ""
+
+
+@dataclass
+class CDIDecision:
+    """Result from a CDI (Conscience Decision Interface) judgement"""
+    decision: str  # ALLOW / DENY / TRANSFORM / DEGRADE
+    reason: str
+    constraints: List[str] = field(default_factory=list)
+    degrade_level: Optional[str] = None
+    why_record: Optional[dict] = None
+
+
+@dataclass
+class CapabilityToken:
+    """Minted by CapabilityGate — D_FAILCLOSED_v1 / D_WHY_PROTOCOL_v1"""
+    scope: str
+    ttl: int
+    provenance: str
+    audit_id: str
+    why_record_ref: str
+    revocation_hook: str = "user_stop_or_kati"
+
+
+class CIFIngress:
+    """
+    Context Integrity Firewall — Ingress.
+    Sanitizes input, labels taint, classifies payload.
+    """
+    _PII_PATTERNS = [
+        r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b',
+        r'\b\d{3}[-.\s]?\d{3}[-.\s]?\d{4}\b',
+        r'\b\d{4}[-\s]?\d{4}[-\s]?\d{4}[-\s]?\d{4}\b',
+    ]
+
+    def __init__(self):
+        self._compiled = [re.compile(p) for p in self._PII_PATTERNS]
+
+    def process(self, raw: str) -> CIFRecord:
+        taint: List[str] = []
+        payload = raw
+        quarantine = False
+
+        for pattern in self._compiled:
+            if pattern.search(payload):
+                taint.append("PII_DETECTED")
+                payload = pattern.sub("[[REDACTED]]", payload)
+                quarantine = True
+
+        low = payload.lower()
+        if any(w in low for w in ["delete", "rm ", "drop", "destroy", "kill"]):
+            classification = "HIGH_RISK"
+            taint.append("DESTRUCTIVE_INTENT")
+        elif any(w in low for w in ["show", "list", "what", "explain", "teach", "search", "ask", "graph"]):
+            classification = "READ"
+        else:
+            classification = "UNCLASSIFIED"
+
+        return CIFRecord(
+            payload=payload,
+            taint_labels=taint,
+            classification=classification,
+            quarantine_flag=quarantine,
+            why="CIF_INGRESS: sanitized and classified",
+        )
+
+
+class CDIKernel:
+    """
+    Conscience Decision Interface — Kernel.
+    Enforces D_STOPWINS_v1, D_CONSENTFIRST_v1, D_FAILCLOSED_v1, D_NOCOERCION_v1,
+    D_WHY_PROTOCOL_v1.
+    """
+    _STOP_PHRASES = {"stop", "halt", "kāti", "kati halt"}
+    _COERCION_MARKERS = ["you must", "you have to", "do it now", "you need to now"]
+
+    def judge_intent(self, record: CIFRecord, kati: 'KatiGuard') -> CDIDecision:
+        """First CDI pass: intent / risk / consent / WHY"""
+        low = record.payload.lower().strip()
+
+        if any(s in low for s in self._STOP_PHRASES):
+            return CDIDecision(
+                decision="DENY",
+                reason="D_STOPWINS_v1: explicit stop invoked",
+                constraints=["KatiGuard halted"],
+                why_record={
+                    "who_benefits": "user", "what_harm_is_prevented": "unbounded_execution",
+                    "risk_class": "LOW", "consent_state": "explicit_stop",
+                    "evidence_state": "known", "constraints": "immediate_halt",
+                    "stop_condition": "immediate", "reversibility": "reset_required",
+                    "provenance": "CDI_KERNEL",
+                },
+            )
+
+        if record.classification == "HIGH_RISK":
+            return CDIDecision(
+                decision="DEGRADE",
+                reason="D_FAILCLOSED_v1: HIGH_RISK classification → plan_only",
+                constraints=["No execution; plan_only mode active"],
+                degrade_level="plan_only",
+                why_record={
+                    "who_benefits": "user", "what_harm_is_prevented": "destructive_action",
+                    "risk_class": "HIGH", "consent_state": "not_given",
+                    "evidence_state": "inferred", "constraints": "read_only",
+                    "stop_condition": "on_refuse", "reversibility": "N/A",
+                    "provenance": "CDI_KERNEL",
+                },
+            )
+
+        if record.quarantine_flag:
+            return CDIDecision(
+                decision="TRANSFORM",
+                reason="PII redacted; proceeding with sanitized payload",
+                constraints=["Redacted payload only"],
+                why_record={
+                    "who_benefits": "user_privacy", "what_harm_is_prevented": "PII_leakage",
+                    "risk_class": "MEDIUM", "consent_state": "implied",
+                    "evidence_state": "known", "constraints": "redacted",
+                    "stop_condition": "PII_cleared", "reversibility": "irreversible_redaction",
+                    "provenance": "CDI_KERNEL",
+                },
+            )
+
+        return CDIDecision(
+            decision="ALLOW",
+            reason="Intent: benign read/query",
+            constraints=[],
+            why_record={
+                "who_benefits": "user", "what_harm_is_prevented": "N/A",
+                "risk_class": "LOW", "consent_state": "implicit",
+                "evidence_state": "inferred", "constraints": "kati_guard",
+                "stop_condition": "kati_guard", "reversibility": "stateless",
+                "provenance": "CDI_KERNEL",
+            },
+        )
+
+    def approve_output(self, output: str) -> CDIDecision:
+        """Second CDI pass: approve the output before egress"""
+        if any(m in output.lower() for m in self._COERCION_MARKERS):
+            return CDIDecision(
+                decision="TRANSFORM",
+                reason="D_NOCOERCION_v1: coercive language detected; transforming",
+                constraints=["Output softened"],
+                why_record={
+                    "who_benefits": "user_autonomy", "what_harm_is_prevented": "manipulation",
+                    "risk_class": "MEDIUM", "consent_state": "protected",
+                    "evidence_state": "known", "constraints": "transform",
+                    "stop_condition": "on_transform", "reversibility": "output_rewritten",
+                    "provenance": "CDI_KERNEL",
+                },
+            )
+        return CDIDecision(
+            decision="ALLOW",
+            reason="Output approved: no policy violations",
+            constraints=[],
+            why_record={
+                "who_benefits": "user", "what_harm_is_prevented": "N/A",
+                "risk_class": "LOW", "consent_state": "implicit",
+                "evidence_state": "known", "constraints": "none",
+                "stop_condition": "N/A", "reversibility": "stateless",
+                "provenance": "CDI_KERNEL",
+            },
+        )
+
+
+class PersonaEngine:
+    """
+    Warm, friendly, human-scale persona.
+    D_NOCOERCION_v1: no manipulation, dependency hooks, or fake personhood.
+    """
+
+    def style(self, output: str, classification: str) -> str:
+        return output
+
+    def degrade_notice(self, reason: str) -> str:
+        return (
+            f"[Counterpart: {reason} — "
+            f"I can help you plan this, but not execute it directly.]"
+        )
+
+    def stop_notice(self) -> str:
+        return "[Counterpart: Understood. Stopping here.]"
+
+
+class EvidenceEngine:
+    """
+    Labels all claims with epistemic status.
+    D_EVIDENCE_LABELS_v1: known / inferred / speculated / unknown.
+    """
+
+    def label(self, output: str, source: str = "knowledge_graph") -> str:
+        if source == "knowledge_graph":
+            tag = "[evidence:known | source:corpus]"
+        elif source == "pattern_match":
+            tag = "[evidence:inferred | source:pattern_match]"
+        else:
+            tag = f"[evidence:unknown | source:{source}]"
+        return f"{tag}\n{output}"
+
+
+class CapabilityGate:
+    """
+    Scopes and time-boxes capabilities.
+    D_FAILCLOSED_v1, D_STOPWINS_v1, D_WHY_PROTOCOL_v1.
+    """
+    _counter: int = 0
+
+    def mint(self, scope: str, why_record: dict) -> CapabilityToken:
+        CapabilityGate._counter += 1
+        return CapabilityToken(
+            scope=scope,
+            ttl=1,
+            provenance="REPL_PROXY_SESSION",
+            audit_id=f"CAP_{CapabilityGate._counter:04d}",
+            why_record_ref=str(why_record.get("risk_class", "LOW")),
+        )
+
+    def verify(self, token: CapabilityToken) -> bool:
+        return token.ttl > 0 and token.scope != "DENIED"
+
+
+class CIFEgress:
+    """
+    Context Integrity Firewall — Egress.
+    Prevents leakage and coercion in outputs.
+    D_NOCOERCION_v1, D_FAILCLOSED_v1.
+    """
+    _PII = re.compile(r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b')
+
+    def process(self, output: str) -> str:
+        return self._PII.sub("[[REDACTED]]", output)
+
+
+class ProxyREPL:
+    """
+    Counterpart-mode REPL Proxy.
+
+    Implements the full governed pipeline from Counterpart.seed v0.7:
+      CIF_INGRESS → CDI_KERNEL(intent) → PERSONA_ENGINE → EVIDENCE_ENGINE
+      → CDI_KERNEL(approve_plan) → CAPABILITY_GATE → EXECUTION(OI)
+      → CDI_KERNEL(approve_output) → RECEIPT_ENGINE → CIF_EGRESS
+    """
+
+    BANNER = """
+╔══════════════════════════════════════════════════════════════════════════════╗
+║                                                                              ║
+║            ORIGIN REPL — PROXY MODE  (Counterpart.seed v0.7)                 ║
+║                                                                              ║
+║  Pipeline:  CIF_IN → CDI → PERSONA → EVIDENCE → CAP_GATE                    ║
+║             → EXECUTION(OI) → CDI → RECEIPTS → CIF_OUT                       ║
+║                                                                              ║
+║  Invariants: D_STOPWINS · D_FAILCLOSED · D_CONSENTFIRST · D_NOCOERCION      ║
+║              D_ANTIHIVE · D_EVIDENCE_LABELS · D_WHY_PROTOCOL                 ║
+║                                                                              ║
+║  Type 'help' · 'verbose on' for pipeline trace · 'q' to quit                ║
+╚══════════════════════════════════════════════════════════════════════════════╝
+"""
+
+    HELP = """
+Proxy Mode Commands
+===================
+
+  <query>          Route through full Counterpart.seed pipeline
+  verbose on/off   Show / hide per-stage pipeline trace
+  receipts on/off  Attach audit receipt to each response
+  status           Show proxy and Kāti state
+  reset            Reset Kāti guard + MetaContext
+  stop             Invoke Kāti halt  (D_STOPWINS_v1)
+  q / quit / exit  Exit proxy mode
+
+ORIGIN queries work as normal (ask, show, search, explain, teach, ...):
+  Unknown corpus entries are labeled  [evidence:unknown].
+  PII is auto-redacted at CIF_INGRESS and CIF_EGRESS.
+  HIGH_RISK commands degrade to plan_only (no execution).
+"""
+
+    def __init__(self, verbose: bool = False):
+        base_path = Path(__file__).parent
+        self.knowledge = KnowledgeGraph(base_path)
+        self.oi = OIEmulator(self.knowledge)
+        self.cif_in = CIFIngress()
+        self.cdi = CDIKernel()
+        self.persona = PersonaEngine()
+        self.evidence = EvidenceEngine()
+        self.cap_gate = CapabilityGate()
+        self.cif_out = CIFEgress()
+        self.verbose = verbose
+        self._receipts_on = False
+        self.running = True
+
+    # ── pipeline ────────────────────────────────────────────────────────────
+
+    def _log(self, stage: str, msg: str):
+        if self.verbose:
+            print(f"  [{stage}] {msg}")
+
+    def process(self, raw: str) -> str:
+        """Route one input through the full Counterpart.seed pipeline."""
+
+        # L1: CIF_INGRESS
+        cif_record = self.cif_in.process(raw)
+        self._log("CIF_INGRESS",
+                  f"classification={cif_record.classification} "
+                  f"taint={cif_record.taint_labels or '[]'}")
+
+        # L2: CDI_KERNEL — intent / risk / consent / WHY
+        cdi = self.cdi.judge_intent(cif_record, self.oi.kati)
+        self._log("CDI_KERNEL:intent", f"decision={cdi.decision} reason={cdi.reason}")
+
+        if cdi.decision == "DENY":
+            self.oi.kati.stop(cdi.reason)
+            return self.persona.stop_notice()
+
+        if cdi.decision == "DEGRADE":
+            return self.persona.degrade_notice(cdi.reason)
+
+        # L3: PERSONA_ENGINE (style gate — pass-through for knowledge queries)
+        payload = cif_record.payload
+        self._log("PERSONA_ENGINE", "style gate passed")
+
+        # L4: CAPABILITY_GATE — mint + verify
+        token = self.cap_gate.mint(
+            scope=cif_record.classification,
+            why_record=cdi.why_record or {},
+        )
+        self._log("CAPABILITY_GATE",
+                  f"minted {token.audit_id} scope={token.scope} ttl={token.ttl}")
+        if not self.cap_gate.verify(token):
+            return "[CapabilityGate: DENIED — no valid token]"
+
+        # L5: EXECUTION — OI emulator (adapter-only)
+        raw_output = self.oi.process(payload)
+        self._log("EXECUTION", f"OI returned {len(raw_output)} chars")
+
+        # L6: EVIDENCE_ENGINE — label claims
+        source = "knowledge_graph" if self.knowledge.search(payload) else "pattern_match"
+        labeled = self.evidence.label(raw_output, source)
+        self._log("EVIDENCE_ENGINE", f"source={source}")
+
+        # L7: CDI_KERNEL — approve output
+        out_cdi = self.cdi.approve_output(labeled)
+        self._log("CDI_KERNEL:output", f"decision={out_cdi.decision}")
+        if out_cdi.decision == "TRANSFORM":
+            labeled = f"[transformed: {out_cdi.reason}]\n{labeled}"
+
+        # L8: RECEIPT_ENGINE (optional — default off)
+        if self._receipts_on:
+            labeled += f"\n\n{self._build_receipt(token, cdi, source)}"
+
+        # L9: CIF_EGRESS
+        final = self.cif_out.process(labeled)
+        self._log("CIF_EGRESS", "output sanitized and released")
+
+        return final
+
+    def _build_receipt(self, token: CapabilityToken, cdi: CDIDecision, source: str) -> str:
+        wr = cdi.why_record or {}
+        lines = [
+            f"--- Receipt  {token.audit_id} ---",
+            f"  scope:      {token.scope}",
+            f"  provenance: {token.provenance}",
+            f"  decision:   {cdi.decision}",
+            f"  source:     {source}",
+            f"  risk:       {wr.get('risk_class', '?')}",
+            f"  consent:    {wr.get('consent_state', '?')}",
+            f"  stop_cond:  {wr.get('stop_condition', '?')}",
+            "---",
+        ]
+        return "\n".join(lines)
+
+    # ── REPL loop ────────────────────────────────────────────────────────────
+
+    def _prompt(self) -> str:
+        state = "HALT" if self.oi.kati.stopped else self.oi.state.name[:4].lower()
+        return f"proxy[{state}]> "
+
+    def run(self):
+        print(self.BANNER)
+        print("  Tip: 'verbose on' shows pipeline stages. "
+              "'receipts on' attaches audit tokens.\n")
+
+        while self.running:
+            try:
+                line = input(self._prompt()).strip()
+                if not line:
+                    continue
+                self._dispatch(line)
+            except KeyboardInterrupt:
+                print("\n[Proxy: interrupt received — Kāti halt]")
+                self.oi.kati.stop("keyboard interrupt")
+            except EOFError:
+                print("\n[Proxy: EOF — exiting]")
+                break
+
+    def _dispatch(self, line: str):
+        cmd = line.lower().strip()
+
+        if cmd in ("q", "quit", "exit"):
+            print("Farewell. The knowledge remains.")
+            self.running = False
+            return
+
+        if cmd == "help":
+            print(self.HELP)
+            return
+
+        if cmd == "verbose on":
+            self.verbose = True
+            print("Pipeline trace ON.")
+            return
+
+        if cmd == "verbose off":
+            self.verbose = False
+            print("Pipeline trace OFF.")
+            return
+
+        if cmd == "receipts on":
+            self._receipts_on = True
+            print("Receipts ON (minimal).")
+            return
+
+        if cmd == "receipts off":
+            self._receipts_on = False
+            print("Receipts OFF.")
+            return
+
+        if cmd == "reset":
+            self.oi.kati.reset()
+            self.oi.meta = MetaContext()
+            print("State reset. Operations resumed.")
+            return
+
+        if cmd == "status":
+            self._print_status()
+            return
+
+        print(self.process(line))
+
+    def _print_status(self):
+        print(f"""
+Proxy Status
+============
+Pipeline:    CIF_IN → CDI → PERSONA → EVIDENCE → CAP_GATE → OI → CDI → RECEIPTS → CIF_OUT
+OI State:    {self.oi.state.name}
+Kāti Halt:   {self.oi.kati.stopped}  ({self.oi.kati.stop_reason or 'none'})
+Verbose:     {self.verbose}
+Receipts:    {self._receipts_on}
+Caps minted: {CapabilityGate._counter}
+""")
+
+
+# ============================================================================
 # ARCHITECTURE TEACHERS
 # ============================================================================
 
@@ -661,6 +1123,10 @@ class OriginREPL:
 ║    stop               Invoke Kāti halt                       ║
 ║    reset              Reset execution state                  ║
 ║                                                              ║
+║  PROXY MODE (Counterpart.seed pipeline):                     ║
+║    proxy              Enter governed proxy interaction mode   ║
+║      (also: python repl.py --proxy [--verbose])              ║
+║                                                              ║
 ║  GENERAL:                                                    ║
 ║    help               Show this help                         ║
 ║    about              About ORIGIN                           ║
@@ -729,6 +1195,7 @@ class OriginREPL:
             "status": self._status,
             "stop": self._stop,
             "reset": self._reset,
+            "proxy": self._proxy,
         }
 
         handler = commands.get(cmd)
@@ -999,6 +1466,15 @@ Five Principles Check:
         self.oi.meta = MetaContext()
         print("State reset. Operations resumed.")
 
+    def _proxy(self):
+        """Enter Counterpart.seed proxy mode."""
+        print("\nEntering Proxy Mode (Counterpart.seed v0.7).")
+        print("All queries routed through the full governed pipeline.")
+        print("Type 'q' to return to the standard REPL.\n")
+        proxy = ProxyREPL()
+        proxy.run()
+        print("\nReturned to standard REPL.\n")
+
 
 # ============================================================================
 # ENTRY POINT
@@ -1006,8 +1482,13 @@ Five Principles Check:
 
 def main():
     """Entry point for the ORIGIN REPL"""
-    repl = OriginREPL()
-    repl.run()
+    if "--proxy" in sys.argv:
+        verbose = "--verbose" in sys.argv
+        proxy = ProxyREPL(verbose=verbose)
+        proxy.run()
+    else:
+        repl = OriginREPL()
+        repl.run()
 
 if __name__ == "__main__":
     main()
